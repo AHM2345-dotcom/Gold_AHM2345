@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 
 # ============================================================
 # XAUUSD TELEGRAM AI BOT
+# iTick rate-limit qorunması; H4/Həftəlik şamlar digər TF-lərdən qurulur.
 # GitHub Secrets:
 # ITICK_TOKEN, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, GEMINI_API_KEY
 # ============================================================
@@ -23,17 +24,20 @@ GEMINI_URL = (
 )
 
 TIMEFRAME_ORDER = ["M5", "M15", "M30", "H1", "H4", "D1", "W1"]
+# W1 iTick-dən ayrıca soruşulmur: D1 şamlarından hesablanır.
+# Bu, API sorğularının sayını azaldır və 429 riskini aşağı salır.
 TIMEFRAMES = {
     "M5":  ("2", 5),
     "M15": ("3", 15),
     "M30": ("4", 30),
     "H1":  ("5", 60),
     "D1":  ("8", 1440),
-    "W1":  ("9", 10080),
 }
 REQUEST_TIMEOUT = 30
-MAX_API_ATTEMPTS = 5
+MAX_API_ATTEMPTS = 3
+ITICK_MIN_INTERVAL = 16
 TELEGRAM_LIMIT = 3900
+_last_itick_request = 0.0
 
 
 def check_secrets():
@@ -50,13 +54,41 @@ def check_secrets():
         raise RuntimeError("GitHub Secrets çatışmır: " + ", ".join(missing))
 
 
-def request_with_retry(method, url, **kwargs):
+def request_with_retry(method, url, *, itick=False, **kwargs):
+    """
+    Ümumi HTTP retry mexanizmi.
+    iTick sorğuları arasında ən azı 15 saniyə saxlanılır.
+    429 zamanı Retry-After varsa ona əməl edilir.
+    """
+    global _last_itick_request
     last_response = None
 
     for attempt in range(MAX_API_ATTEMPTS):
-        response = requests.request(
-            method, url, timeout=REQUEST_TIMEOUT, **kwargs
-        )
+        if itick:
+            elapsed = time.monotonic() - _last_itick_request
+            wait_for_spacing = ITICK_MIN_INTERVAL - elapsed
+            if wait_for_spacing > 0:
+                print(
+                    f"iTick sorğuları arasında "
+                    f"{wait_for_spacing:.1f} saniyə gözlənilir."
+                )
+                time.sleep(wait_for_spacing)
+
+        try:
+            response = requests.request(
+                method, url, timeout=REQUEST_TIMEOUT, **kwargs
+            )
+        except requests.RequestException:
+            if attempt >= MAX_API_ATTEMPTS - 1:
+                raise
+            delay = 10 * (attempt + 1)
+            print(f"Şəbəkə xətası. {delay} saniyə sonra yenidən yoxlanılır.")
+            time.sleep(delay)
+            continue
+
+        if itick:
+            _last_itick_request = time.monotonic()
+
         last_response = response
 
         if response.status_code not in (429, 500, 502, 503, 504):
@@ -66,14 +98,16 @@ def request_with_retry(method, url, **kwargs):
         if attempt < MAX_API_ATTEMPTS - 1:
             retry_after = response.headers.get("Retry-After")
             try:
-                wait_seconds = (
-                    float(retry_after) if retry_after
-                    else 10 * (attempt + 1)
-                )
+                if retry_after:
+                    wait_seconds = float(retry_after)
+                elif response.status_code == 429:
+                    wait_seconds = 60 * (attempt + 1)
+                else:
+                    wait_seconds = 15 * (attempt + 1)
             except (TypeError, ValueError):
-                wait_seconds = 10 * (attempt + 1)
+                wait_seconds = 60 * (attempt + 1)
 
-            wait_seconds = max(2, min(wait_seconds, 90))
+            wait_seconds = max(5, min(wait_seconds, 180))
             print(
                 f"HTTP {response.status_code}; "
                 f"{wait_seconds:.0f} saniyə gözlənilir."
@@ -100,7 +134,7 @@ def fetch_page(k_type, limit=500, end_time=None):
         params["et"] = str(end_time)
 
     response = request_with_retry(
-        "GET", ITICK_URL, headers=headers, params=params
+        "GET", ITICK_URL, itick=True, headers=headers, params=params
     )
     result = response.json()
 
@@ -140,7 +174,6 @@ def get_candles(k_type, duration_minutes, limit=250, pages=1):
             break
 
         end_time = oldest - 1
-        time.sleep(0.25)
 
     unique = {}
     for item in raw:
@@ -182,6 +215,47 @@ def make_h4(hourly):
 
         result.append({
             "t": bucket,
+            "o": group[0]["o"],
+            "h": max(item["h"] for item in group),
+            "l": min(item["l"] for item in group),
+            "c": group[-1]["c"],
+            "v": sum(item["v"] for item in group),
+        })
+
+    return result
+
+
+
+def make_w1(daily):
+    """
+    Həftəlik şamları bağlanmış D1 şamlarından qurur.
+    Həftə UTC bazasında bazar ertəsi başlayır.
+    Cari, hələ bağlanmamış həftə nəticəyə daxil edilmir.
+    """
+    groups = {}
+    day_ms = 24 * 60 * 60 * 1000
+    week_ms = 7 * day_ms
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+
+    for candle in daily:
+        dt = datetime.fromtimestamp(candle["t"] / 1000, timezone.utc)
+        monday = dt.replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        monday_ms = int(monday.timestamp() * 1000) - dt.weekday() * day_ms
+        groups.setdefault(monday_ms, []).append(candle)
+
+    result = []
+    for week_start, group in sorted(groups.items()):
+        if week_start + week_ms > now_ms:
+            continue
+
+        group.sort(key=lambda item: item["t"])
+        if len(group) < 4:
+            continue
+
+        result.append({
+            "t": week_start,
             "o": group[0]["o"],
             "h": max(item["h"] for item in group),
             "l": min(item["l"] for item in group),
@@ -511,21 +585,28 @@ def main():
 
     datasets = {}
 
-    # M5, M15, M30, D1 və W1 şamları
-    for name in ("M5", "M15", "M30", "D1", "W1"):
+    # M5, M15, M30 və D1 ayrıca alınır.
+    # W1 D1-dən qurulur; H4 isə H1-dən qurulur.
+    request_plan = (
+        ("M5", 250, 1),
+        ("M15", 250, 1),
+        ("M30", 250, 1),
+        # 3 səhifə D1: W1 EMA200 hesablamaq üçün kifayət qədər tarix.
+        ("D1", 500, 3),
+    )
+
+    for name, limit, pages in request_plan:
         k_type, duration = TIMEFRAMES[name]
         try:
-            limit = 500 if name in ("D1", "W1") else 250
             datasets[name] = get_candles(
-                k_type, duration, limit=limit, pages=1
+                k_type, duration, limit=limit, pages=pages
             )
             print(f"{name}: {len(datasets[name])} bağlanmış şam")
         except Exception as error:
             print(f"{name} məlumatı alınmadı: {error}")
             datasets[name] = []
-        time.sleep(0.3)
 
-    # H1-dən H4 qurmaq üçün 2 səhifə (maksimum 1000 H1 şamı)
+    # H1 üçün iki səhifə; H4 sonradan H1 şamlarından yaradılır.
     try:
         hourly = get_candles("5", 60, limit=500, pages=2)
         datasets["H1"] = hourly
@@ -538,6 +619,10 @@ def main():
         print(f"H1/H4 məlumatı alınmadı: {error}")
         datasets["H1"] = []
         datasets["H4"] = []
+
+    # W1 ayrıca API çağırışı etmədən D1-dən hesablanır.
+    datasets["W1"] = make_w1(datasets.get("D1", []))
+    print(f"W1: {len(datasets['W1'])} tamamlanmış həftəlik şam")
 
     analyses = {
         name: calculate(datasets.get(name, []))
@@ -582,7 +667,7 @@ if __name__ == "__main__":
             try:
                 send_telegram(
                     "⚠️ <b>XAUUSD bot xətası</b>\n"
-                    + str(error)[:700]
+                    + html.escape(str(error)[:700])
                     + "\nGitHub Actions loglarını yoxlayın."
                 )
             except Exception as telegram_error:
