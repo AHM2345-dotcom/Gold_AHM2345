@@ -1,139 +1,192 @@
-
 import os
 import time
+import html
 import requests
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
 
-ITICK_TOKEN = os.environ["ITICK_TOKEN"]
-BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
-CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
-GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
+# ============================================================
+# XAUUSD TELEGRAM AI BOT
+# GitHub Secrets:
+# ITICK_TOKEN, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, GEMINI_API_KEY
+# ============================================================
 
-GEMINI_MODEL = "gemini-3.8-flash"
+ITICK_TOKEN = os.getenv("ITICK_TOKEN", "").strip()
+BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+
 ITICK_URL = "https://api-free.itick.org/forex/kline"
+GEMINI_MODEL = "gemini-3.7-flash"
+GEMINI_URL = (
+    f"https://generativelanguage.googleapis.com/v1beta/"
+    f"models/{GEMINI_MODEL}:generateContent"
+)
 
+TIMEFRAME_ORDER = ["M5", "M15", "M30", "H1", "H4", "D1", "W1"]
 TIMEFRAMES = {
-    "M5": ("2", 5),
+    "M5":  ("2", 5),
     "M15": ("3", 15),
     "M30": ("4", 30),
-    "H1": ("5", 60),
-    "D1": ("8", 1440),
-    "W1": ("9", 10080),
+    "H1":  ("5", 60),
+    "D1":  ("8", 1440),
+    "W1":  ("9", 10080),
 }
+REQUEST_TIMEOUT = 30
+MAX_API_ATTEMPTS = 5
+TELEGRAM_LIMIT = 3900
 
 
-def send_telegram(message):
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+def check_secrets():
+    missing = []
+    for name, value in (
+        ("ITICK_TOKEN", ITICK_TOKEN),
+        ("TELEGRAM_BOT_TOKEN", BOT_TOKEN),
+        ("TELEGRAM_CHAT_ID", CHAT_ID),
+        ("GEMINI_API_KEY", GEMINI_API_KEY),
+    ):
+        if not value:
+            missing.append(name)
+    if missing:
+        raise RuntimeError("GitHub Secrets çatışmır: " + ", ".join(missing))
 
-    r = requests.post(
-        url,
-        json={"chat_id": CHAT_ID, "text": message},
-        timeout=30
-    )
-    r.raise_for_status()
+
+def request_with_retry(method, url, **kwargs):
+    last_response = None
+
+    for attempt in range(MAX_API_ATTEMPTS):
+        response = requests.request(
+            method, url, timeout=REQUEST_TIMEOUT, **kwargs
+        )
+        last_response = response
+
+        if response.status_code not in (429, 500, 502, 503, 504):
+            response.raise_for_status()
+            return response
+
+        if attempt < MAX_API_ATTEMPTS - 1:
+            retry_after = response.headers.get("Retry-After")
+            try:
+                wait_seconds = (
+                    float(retry_after) if retry_after
+                    else 10 * (attempt + 1)
+                )
+            except (TypeError, ValueError):
+                wait_seconds = 10 * (attempt + 1)
+
+            wait_seconds = max(2, min(wait_seconds, 90))
+            print(
+                f"HTTP {response.status_code}; "
+                f"{wait_seconds:.0f} saniyə gözlənilir."
+            )
+            time.sleep(wait_seconds)
+
+    if last_response is not None:
+        last_response.raise_for_status()
+    raise RuntimeError("API sorğusu uğursuz oldu.")
 
 
-def get_candles(k_type, limit=250):
+def fetch_page(k_type, limit=500, end_time=None):
     headers = {
         "accept": "application/json",
-        "token": ITICK_TOKEN
+        "token": ITICK_TOKEN,
     }
-
     params = {
         "region": "GB",
         "code": "XAUUSD",
-        "kType": k_type,
-        "limit": str(limit)
+        "kType": str(k_type),
+        "limit": str(limit),
     }
+    if end_time is not None:
+        params["et"] = str(end_time)
 
-    r = requests.get(
-        ITICK_URL,
-        headers=headers,
-        params=params,
-        timeout=30
+    response = request_with_retry(
+        "GET", ITICK_URL, headers=headers, params=params
     )
-    r.raise_for_status()
+    result = response.json()
 
-    result = r.json()
-
-    if result.get("code") != 0 or not result.get("data"):
-        raise RuntimeError(f"iTick error: {result}")
-
-    now = datetime.now(timezone.utc)
-    candles = []
-
-    for c in result["data"]:
-        candle_time = datetime.fromtimestamp(
-            c["t"] / 1000, timezone.utc
+    if result.get("code") != 0:
+        raise RuntimeError(
+            f"iTick API xətası: {result.get('msg', result)}"
         )
 
-        candles.append({
-            "t": int(c["t"]),
-            "o": float(c["o"]),
-            "h": float(c["h"]),
-            "l": float(c["l"]),
-            "c": float(c["c"]),
-            "v": float(c.get("v", 0))
-        })
+    data = result.get("data") or []
+    return data
 
-    # Yalnız bağlanmış şamlar
-    minutes = int(params["limit"])  # overwritten below
-    durations = {
-        "2": 5, "3": 15, "4": 30,
-        "5": 60, "8": 1440, "9": 10080
+
+def normalize_candle(item):
+    return {
+        "t": int(item["t"]),
+        "o": float(item["o"]),
+        "h": float(item["h"]),
+        "l": float(item["l"]),
+        "c": float(item["c"]),
+        "v": float(item.get("v", 0) or 0),
     }
-    duration = durations[k_type]
 
-    candles = [
-        c for c in candles
-        if datetime.fromtimestamp(
-            c["t"] / 1000, timezone.utc
-        ) + timedelta(minutes=duration) <= now
+
+def get_candles(k_type, duration_minutes, limit=250, pages=1):
+    raw = []
+    end_time = None
+
+    for page in range(pages):
+        batch = fetch_page(k_type, limit=min(limit, 500), end_time=end_time)
+        if not batch:
+            break
+
+        raw.extend(batch)
+        oldest = min(int(item["t"]) for item in batch)
+
+        if len(batch) < min(limit, 500):
+            break
+
+        end_time = oldest - 1
+        time.sleep(0.25)
+
+    unique = {}
+    for item in raw:
+        try:
+            candle = normalize_candle(item)
+            unique[candle["t"]] = candle
+        except (KeyError, TypeError, ValueError):
+            continue
+
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    duration_ms = duration_minutes * 60 * 1000
+
+    # Yalnız bağlanmış şamlar: açılış vaxtı + interval <= indiki vaxt.
+    closed = [
+        candle for candle in unique.values()
+        if candle["t"] + duration_ms <= now_ms
     ]
-
-    return sorted(candles, key=lambda x: x["t"])
+    return sorted(closed, key=lambda candle: candle["t"])
 
 
 def make_h4(hourly):
     groups = {}
+    hour_ms = 60 * 60 * 1000
+    four_hours_ms = 4 * hour_ms
 
-    for c in hourly:
-        dt = datetime.fromtimestamp(
-            c["t"] / 1000, timezone.utc
-        )
-
-        start_hour = (dt.hour // 4) * 4
-        bucket = dt.replace(
-            hour=start_hour, minute=0,
-            second=0, microsecond=0
-        )
-        key = int(bucket.timestamp() * 1000)
-
-        groups.setdefault(key, []).append(c)
+    for candle in hourly:
+        bucket = (candle["t"] // four_hours_ms) * four_hours_ms
+        groups.setdefault(bucket, []).append(candle)
 
     result = []
-
-    for key, group in sorted(groups.items()):
-        group = sorted(group, key=lambda x: x["t"])
+    for bucket, group in sorted(groups.items()):
+        group.sort(key=lambda item: item["t"])
+        expected = [bucket + i * hour_ms for i in range(4)]
 
         if len(group) != 4:
             continue
-
-        expected = [
-            key + i * 60 * 60 * 1000
-            for i in range(4)
-        ]
-
-        if [c["t"] for c in group] != expected:
+        if [item["t"] for item in group] != expected:
             continue
 
         result.append({
-            "t": key,
+            "t": bucket,
             "o": group[0]["o"],
-            "h": max(c["h"] for c in group),
-            "l": min(c["l"] for c in group),
+            "h": max(item["h"] for item in group),
+            "l": min(item["l"] for item in group),
             "c": group[-1]["c"],
-            "v": sum(c["v"] for c in group)
+            "v": sum(item["v"] for item in group),
         })
 
     return result
@@ -147,272 +200,391 @@ def ema(values, period):
     multiplier = 2 / (period + 1)
 
     for value in values[period:]:
-        result = (
-            value - result
-        ) * multiplier + result
+        result = (value - result) * multiplier + result
+
+    return result
+
+
+def ema_series(values, period):
+    if len(values) < period:
+        return None
+
+    result = [None] * (period - 1)
+    current = sum(values[:period]) / period
+    result.append(current)
+    multiplier = 2 / (period + 1)
+
+    for value in values[period:]:
+        current = (value - current) * multiplier + current
+        result.append(current)
 
     return result
 
 
 def rsi(values, period=14):
-    if len(values) < period + 1:
+    if len(values) <= period:
         return None
 
     changes = [
         values[i] - values[i - 1]
         for i in range(1, len(values))
     ]
+    gains = [max(change, 0) for change in changes]
+    losses = [max(-change, 0) for change in changes]
 
-    gains = [max(x, 0) for x in changes]
-    losses = [max(-x, 0) for x in changes]
+    average_gain = sum(gains[:period]) / period
+    average_loss = sum(losses[:period]) / period
 
-    avg_gain = sum(gains[:period]) / period
-    avg_loss = sum(losses[:period]) / period
-
-    for i in range(period, len(changes)):
-        avg_gain = (
-            avg_gain * (period - 1) + gains[i]
+    for index in range(period, len(changes)):
+        average_gain = (
+            average_gain * (period - 1) + gains[index]
+        ) / period
+        average_loss = (
+            average_loss * (period - 1) + losses[index]
         ) / period
 
-        avg_loss = (
-            avg_loss * (period - 1) + losses[i]
-        ) / period
+    if average_loss == 0:
+        return 100.0 if average_gain > 0 else 50.0
 
-    if avg_loss == 0:
-        return 100.0
+    relative_strength = average_gain / average_loss
+    return 100 - (100 / (1 + relative_strength))
 
-    rs = avg_gain / avg_loss
-    return 100 - (100 / (1 + rs))
+
+def macd(values):
+    fast = ema_series(values, 12)
+    slow = ema_series(values, 26)
+
+    if fast is None or slow is None:
+        return None, None, None
+
+    macd_line = []
+    for fast_value, slow_value in zip(fast, slow):
+        if fast_value is None or slow_value is None:
+            macd_line.append(None)
+        else:
+            macd_line.append(fast_value - slow_value)
+
+    valid = [value for value in macd_line if value is not None]
+    signal_values = ema_series(valid, 9)
+    if signal_values is None:
+        return None, None, None
+
+    macd_value = valid[-1]
+    signal_value = signal_values[-1]
+    return macd_value, signal_value, macd_value - signal_value
 
 
 def calculate(candles):
     if len(candles) < 35:
         return None
 
-    closes = [c["c"] for c in candles]
+    closes = [item["c"] for item in candles]
     price = closes[-1]
+    ema50 = ema(closes, 50)
+    ema200 = ema(closes, 200)
+    rsi_value = rsi(closes, 14)
+    macd_value, signal_value, histogram = macd(closes)
 
-    e50 = ema(closes, 50)
-    e200 = ema(closes, 200)
+    if ema50 is None:
+        trend = "Məlumat azdır"
+    elif ema200 is not None and price > ema50 > ema200:
+        trend = "BULLISH"
+    elif ema200 is not None and price < ema50 < ema200:
+        trend = "BEARISH"
+    elif price > ema50:
+        trend = "BULLISH"
+    elif price < ema50:
+        trend = "BEARISH"
+    else:
+        trend = "NEUTRAL"
 
-    rsi_value = rsi(closes)
+    recent = candles[-50:]
+    support = min(item["l"] for item in recent)
+    resistance = max(item["h"] for item in recent)
 
-    ema12 = ema(closes, 12)
-    ema26 = ema(closes, 26)
-
-    macd_values = []
-
-    if len(closes) >= 40:
-        for i in range(26, len(closes) + 1):
-            fast = ema(closes[:i], 12)
-            slow = ema(closes[:i], 26)
-            macd_values.append(fast - slow)
-
-    macd_line = (
-        macd_values[-1] if macd_values else None
-    )
-    signal = ema(macd_values, 9) if len(macd_values) >= 9 else None
-
-    trend = "NEUTRAL"
-
-    if e50 is not None and e200 is not None:
-        if price > e50 > e200:
-            trend = "BULLISH"
-        elif price < e50 < e200:
-            trend = "BEARISH"
-
-    elif e50 is not None:
-        if price > e50:
-            trend = "BULLISH"
-        elif price < e50:
-            trend = "BEARISH"
-
-    macd_status = "N/A"
-
-    if macd_line is not None and signal is not None:
-        macd_status = (
-            "BUY" if macd_line > signal else "SELL"
-        )
-
-    support = min(c["l"] for c in candles[-50:])
-    resistance = max(c["h"] for c in candles[-50:])
+    if macd_value is None:
+        macd_signal = "Məlumat azdır"
+    elif macd_value > signal_value:
+        macd_signal = "ALICILAR"
+    elif macd_value < signal_value:
+        macd_signal = "SATICILAR"
+    else:
+        macd_signal = "NEYTRAL"
 
     return {
         "price": price,
-        "ema50": e50,
-        "ema200": e200,
+        "ema50": ema50,
+        "ema200": ema200,
         "rsi": rsi_value,
-        "macd": macd_status,
+        "macd": macd_value,
+        "macd_signal": signal_value,
+        "macd_hist": histogram,
+        "macd_status": macd_signal,
         "trend": trend,
         "support": support,
-        "resistance": resistance
+        "resistance": resistance,
+        "count": len(candles),
+        "candle_time": candles[-1]["t"],
     }
 
 
-def fmt(value):
-    return "N/A" if value is None else f"{value:.2f}"
+def fmt(value, digits=2):
+    if value is None:
+        return "—"
+    return f"{value:.{digits}f}"
+
+
+def build_telegram_table(analyses):
+    lines = [
+        "🟡 <b>XAUUSD — ÇOXZAMANLI TEXNİKİ ANALİZ</b>",
+        f"🕒 {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}",
+        "",
+        "<pre>",
+        "TF   TREND     PRICE      EMA50      EMA200     RSI   MACD",
+        "------------------------------------------------------------",
+    ]
+
+    for name in TIMEFRAME_ORDER:
+        item = analyses.get(name)
+        if not item:
+            lines.append(f"{name:<4} DATA INSUFFICIENT")
+            continue
+
+        rsi_text = fmt(item["rsi"], 1)
+        lines.append(
+            f"{name:<4} {item['trend']:<9} "
+            f"{fmt(item['price']):>9} "
+            f"{fmt(item['ema50']):>10} "
+            f"{fmt(item['ema200']):>10} "
+            f"{rsi_text:>5} {item['macd_status']}"
+        )
+
+    lines.extend(["</pre>", "", "📍 <b>SUPPORT / RESISTANCE</b>"])
+    for name in TIMEFRAME_ORDER:
+        item = analyses.get(name)
+        if item:
+            lines.append(
+                f"{name}: Support <b>{fmt(item['support'])}</b> | "
+                f"Resistance <b>{fmt(item['resistance'])}</b>"
+            )
+
+    lines.append(
+        "\n<i>Qeyd: S/R son 50 bağlanmış şamın lokal "
+        "minimum/maksimumudur; zəmanətli səviyyə deyil.</i>"
+    )
+    return "\n".join(lines)
+
+
+def build_ai_input(analyses):
+    rows = []
+    for name in TIMEFRAME_ORDER:
+        item = analyses.get(name)
+        if not item:
+            rows.append(f"{name}: məlumat kifayət deyil.")
+            continue
+
+        rows.append(
+            f"{name}: trend={item['trend']}, price={fmt(item['price'], 3)}, "
+            f"EMA50={fmt(item['ema50'], 3)}, "
+            f"EMA200={fmt(item['ema200'], 3)}, "
+            f"RSI14={fmt(item['rsi'], 1)}, "
+            f"MACD={fmt(item['macd'], 4)}, "
+            f"MACD signal={fmt(item['macd_signal'], 4)}, "
+            f"MACD status={item['macd_status']}, "
+            f"support={fmt(item['support'], 3)}, "
+            f"resistance={fmt(item['resistance'], 3)}, "
+            f"closed candles={item['count']}"
+        )
+
+    return "\n".join(rows)
 
 
 def get_gemini_analysis(data):
-    url = (
-        "https://generativelanguage.googleapis.com/"
-        f"v1beta/models/{GEMINI_MODEL}:generateContent"
-    )
-
     prompt = f"""
-Sən XAUUSD üzrə texniki analiz köməkçisisən.
+Sən XAUUSD bazarını təhlil edən ehtiyatlı texniki analistsən.
+Cavabı yalnız Azərbaycan dilində yaz. Aşağıdakı məlumatlar
+bağlanmış şamlardan və hesablanmış indikatorlardan götürülüb.
 
-Aşağıdakı real texniki məlumatları təhlil et:
-
+TIMEFRAME MƏLUMATLARI:
 {data}
 
-Azərbaycan dilində cavab ver.
+TƏLƏBLƏR:
+1. Zaman intervallarını bu ardıcıllıqla təhlil et: M5, M15, M30, H1, H4, D1, W1.
+2. Ümumi istiqaməti müəyyən etmək üçün ilk növbədə H4, D1 və W1-i,
+   giriş vaxtlaması üçün M5/M15-i, təsdiq üçün M30/H1-i nəzərə al.
+3. EMA50/EMA200, RSI və MACD siqnallarının mənasını izah et.
+4. Zaman intervalları ziddiyyətlidirsə, bunu açıq bildir və riskin
+   artdığını qeyd et.
+5. Support və Resistance səviyyələrini şərh et. Bunlar zəmanətli
+   səviyyələr deyil.
+6. Sonda yalnız bir qərar ver: BUY, SELL və ya WAIT.
+7. Entry, Stop Loss, TP1, TP2, TP3 yalnız məlumatlar bunu
+   əsaslandırırsa göstər. Əks halda qiymət uydurma və WAIT yaz.
+8. Gələcək qiyməti dəqiq bildiyini iddia etmə. Ehtimallara əsaslanan
+   texniki ssenari təqdim et.
+9. Məlumat çatışmırsa, bunu bildir.
 
-Tələblər:
-1. Bütün timeframe-ləri birlikdə təhlil et.
-2. Əvvəl əsas trendi müəyyən et.
-3. M5 və M15 giriş üçün, M30 və H1 təsdiq üçün,
-   H4, D1 və W1 böyük trend üçün istifadə olunsun.
-4. Trend ziddiyyətlərini göstər.
-5. Support və Resistance zonalarını izah et.
-6. RSI və MACD siqnallarını şərh et.
-7. BUY, SELL və ya WAIT qərarı ver.
-8. Entry, Stop Loss, TP1, TP2, TP3 yalnız
-   texniki əsaslandırma olduqda göstərilsin.
-9. Məlumat çatışmırsa WAIT yaz.
-10. Gələcək qiyməti dəqiq bildiyini iddia etmə.
-11. Heç bir göstəricini uydurma.
-
-Cavab strukturu:
-📊 ÜMUMİ BAZAR ANALİZİ
-📈 TIMEFRAME ANALİZİ
+CAVAB STRUKTURU:
+📊 ÜMUMİ BAZAR İSTİQAMƏTİ
+⏱ TIMEFRAME ANALİZİ
 🟢 ALICILAR / 🔴 SATICILAR
 📍 SUPPORT / RESISTANCE
-🎯 TİCARƏT SİQNALI
+🎯 TİCARƏT QƏRARI: BUY / SELL / WAIT
+Giriş, Stop Loss və Take Profit (yalnız əsaslandırıla bilirsə)
 ⚠️ RİSKLƏR
-"""
+""".strip()
 
-    response = requests.post(
-        url,
-        params={"key": GEMINI_API_KEY},
+    response = request_with_retry(
+        "POST",
+        GEMINI_URL,
+        headers={
+            "x-goog-api-key": GEMINI_API_KEY,
+            "Content-Type": "application/json",
+        },
         json={
-            "contents": [{
-                "parts": [{"text": prompt}]
-            }],
+            "contents": [
+                {"parts": [{"text": prompt}]}
+            ],
             "generationConfig": {
                 "temperature": 0.2,
-                "maxOutputTokens": 1200
-            }
+                "maxOutputTokens": 1600,
+            },
         },
-        timeout=60
     )
 
-    response.raise_for_status()
     result = response.json()
+    candidates = result.get("candidates") or []
+    if not candidates:
+        raise RuntimeError(f"Gemini cavabı yoxdur: {result}")
 
-    return result["candidates"][0]["content"]["parts"][0]["text"]
+    parts = (
+        candidates[0].get("content", {}).get("parts", [])
+    )
+    text_parts = [
+        part.get("text", "")
+        for part in parts
+        if part.get("text")
+    ]
+    if not text_parts:
+        raise RuntimeError("Gemini cavabında mətn yoxdur.")
+
+    return "\n".join(text_parts).strip()
+
+
+def send_telegram(message):
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+
+    # Telegram mesaj limitinə görə mətn hissələrə bölünür.
+    remaining = message.strip()
+    chunks = []
+
+    while len(remaining) > TELEGRAM_LIMIT:
+        split_at = remaining.rfind("\n", 0, TELEGRAM_LIMIT)
+        if split_at < TELEGRAM_LIMIT // 2:
+            split_at = TELEGRAM_LIMIT
+        chunks.append(remaining[:split_at].strip())
+        remaining = remaining[split_at:].strip()
+
+    if remaining:
+        chunks.append(remaining)
+
+    for chunk in chunks:
+        response = request_with_retry(
+            "POST",
+            url,
+            json={
+                "chat_id": CHAT_ID,
+                "text": chunk,
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+            },
+        )
+        result = response.json()
+        if not result.get("ok"):
+            raise RuntimeError(f"Telegram xətası: {result}")
+        time.sleep(0.3)
 
 
 def main():
+    check_secrets()
+    print("XAUUSD çoxzamanlı analiz başlayır...")
+
     datasets = {}
 
-    # M5, M15, M30, H1, D1, W1
-    for name, (code, minutes) in TIMEFRAMES.items():
-        print(f"Downloading {name}...")
-        datasets[name] = get_candles(
-            code,
-            500 if name in ("H1", "W1") else 250
-        )
+    # M5, M15, M30, D1 və W1 şamları
+    for name in ("M5", "M15", "M30", "D1", "W1"):
+        k_type, duration = TIMEFRAMES[name]
+        try:
+            limit = 500 if name in ("D1", "W1") else 250
+            datasets[name] = get_candles(
+                k_type, duration, limit=limit, pages=1
+            )
+            print(f"{name}: {len(datasets[name])} bağlanmış şam")
+        except Exception as error:
+            print(f"{name} məlumatı alınmadı: {error}")
+            datasets[name] = []
         time.sleep(0.3)
 
-    # H4 H1 şamlarından yaradılır
-    datasets["H4"] = make_h4(datasets["H1"])
-
-    order = ["M5", "M15", "M30", "H1", "H4", "D1", "W1"]
-
-    analyses = {}
-
-    for name in order:
-        analyses[name] = calculate(datasets[name])
-
-    if not analyses["M5"]:
-        raise RuntimeError("M5 indicator data unavailable")
-
-    # Telegram cədvəli
-    lines = [
-        "🟡 XAUUSD | MULTI-TIMEFRAME",
-        "━━━━━━━━━━━━━━━━━━━━",
-        "TF | TREND | EMA50 | EMA200 | RSI | MACD",
-        "━━━━━━━━━━━━━━━━━━━━"
-    ]
-
-    for name in order:
-        a = analyses[name]
-
-        if not a:
-            lines.append(f"{name} | DATA INSUFFICIENT")
-            continue
-
-        lines.append(
-            f"{name} | {a['trend']} | "
-            f"{fmt(a['ema50'])} | "
-            f"{fmt(a['ema200'])} | "
-            f"{fmt(a['rsi'])} | {a['macd']}"
+    # H1-dən H4 qurmaq üçün 2 səhifə (maksimum 1000 H1 şamı)
+    try:
+        hourly = get_candles("5", 60, limit=500, pages=2)
+        datasets["H1"] = hourly
+        datasets["H4"] = make_h4(hourly)
+        print(
+            f"H1: {len(datasets['H1'])}, "
+            f"H4: {len(datasets['H4'])} bağlanmış şam"
         )
+    except Exception as error:
+        print(f"H1/H4 məlumatı alınmadı: {error}")
+        datasets["H1"] = []
+        datasets["H4"] = []
 
-    lines.append("━━━━━━━━━━━━━━━━━━━━")
+    analyses = {
+        name: calculate(datasets.get(name, []))
+        for name in TIMEFRAME_ORDER
+    }
 
-    lines.append(
-        f"M5 Support: {fmt(analyses['M5']['support'])}"
-    )
-    lines.append(
-        f"M5 Resistance: {fmt(analyses['M5']['resistance'])}"
-    )
+    if not any(analyses.values()):
+        raise RuntimeError("Heç bir timeframe üzrə kifayət qədər məlumat yoxdur.")
 
-    table = "\n".join(lines)
-
-    # AI üçün məlumat
-    ai_data = ""
-
-    for name in order:
-        a = analyses[name]
-
-        if not a:
-            ai_data += f"\n{name}: DATA INSUFFICIENT\n"
-            continue
-
-        ai_data += (
-            f"\n{name}: "
-            f"Price={fmt(a['price'])}, "
-            f"Trend={a['trend']}, "
-            f"EMA50={fmt(a['ema50'])}, "
-            f"EMA200={fmt(a['ema200'])}, "
-            f"RSI={fmt(a['rsi'])}, "
-            f"MACD={a['macd']}, "
-            f"Support={fmt(a['support'])}, "
-            f"Resistance={fmt(a['resistance'])}\n"
-        )
+    table = build_telegram_table(analyses)
+    ai_data = build_ai_input(analyses)
 
     try:
         ai_text = get_gemini_analysis(ai_data)
     except Exception as error:
+        print(f"Gemini xətası: {error}")
         ai_text = (
-            "⚠️ AI analizi hazır deyil.\n"
-            f"Səbəb: {str(error)[:300]}"
+            "AI analizi hazırda mümkün olmadı.\n"
+            f"Səbəb: {str(error)[:400]}\n"
+            "Yuxarıdakı texniki cədvəl iTick məlumatlarından hesablanıb."
         )
 
+    ai_text = html.escape(ai_text)
     message = (
         table
-        + "\n\n"
-        + "━━━━━━━━━━━━━━━━━━━━\n"
-        + "🧠 AI İZAHLİ ANALİZ\n"
+        + "\n\n🤖 <b>GEMINI AI — İZAHLİ ANALİZ</b>\n"
         + "━━━━━━━━━━━━━━━━━━━━\n"
         + ai_text
-        + "\n\nSource: iTick + Gemini"
+        + "\n\nMənbə: iTick + Gemini AI"
     )
 
     send_telegram(message)
+    print("Telegram hesabına analiz uğurla göndərildi.")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as error:
+        print(f"BOT ERROR: {error}")
+        if BOT_TOKEN and CHAT_ID:
+            try:
+                send_telegram(
+                    "⚠️ <b>XAUUSD bot xətası</b>\n"
+                    + str(error)[:700]
+                    + "\nGitHub Actions loglarını yoxlayın."
+                )
+            except Exception as telegram_error:
+                print(f"Telegram xəta bildirişi göndərilmədi: {telegram_error}")
+        raise
